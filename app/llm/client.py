@@ -66,7 +66,7 @@ async def complete(
     messages: list[dict],
     model: str,
     max_tokens: int,
-    temperature: float = 1.0,
+    temperature: float | None = None,
     timeout: float | None = None,
     tools: list[dict] | None = None,
     user_id: int | None = None,
@@ -81,8 +81,9 @@ async def complete(
     """
     retries = settings.llm_retries if retries is None else retries
     kwargs: dict = {"model": model, "max_tokens": max_tokens,
-                    "temperature": temperature, "system": system,
-                    "messages": messages}
+                    "system": system, "messages": messages}
+    if temperature is not None:  # some models (Opus 4.8) reject the param entirely
+        kwargs["temperature"] = temperature
     if timeout is not None:
         kwargs["timeout"] = timeout
     if tools:
