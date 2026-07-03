@@ -31,6 +31,12 @@ def ensure_project_dir(project_id: int) -> Path:
     return d
 
 
+def delete_project_dir(project_id: int) -> None:
+    """/delete — remove the whole project dir (repo copy, brief, outline, manifest,
+    uploaded docs). We store copies of people's codebases; deletion must be real."""
+    shutil.rmtree(project_dir(project_id), ignore_errors=True)
+
+
 def reset_repo(project_id: int) -> Path:
     """Wipe repo/ for a fresh (re-)ingestion. Uploaded docs are a sibling dir,
     so they're untouched here and re-copied into repo/ by the pipeline."""

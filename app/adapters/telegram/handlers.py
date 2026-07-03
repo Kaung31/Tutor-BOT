@@ -16,6 +16,7 @@ from app.adapters.telegram import rendering
 from app.config import settings
 from app.core.ingestion import cloner, doc_collector, pipeline
 from app.core.tutor import agent
+from app.llm.client import LLMError
 from app.storage import db, files
 
 log = logging.getLogger(__name__)
@@ -29,7 +30,9 @@ START_TEXT = (
     "your project, then teach you how it works.\n\n"
     "• Send a repo URL (or /learn <url>) to begin\n"
     "• /lessons — your course\n• /refresh — re-read after you've changed code\n"
-    "• /projects — switch project\n• /progress • /help\n\n"
+    "• /projects — switch project\n• /progress — your progress\n"
+    "• /reset — clear our chat (keeps lesson progress)\n"
+    "• /delete — remove a project for good\n• /help\n\n"
     "You can also upload a .zip (for private repos) or docs (pdf/md/txt/docx)."
 )
 
@@ -117,6 +120,33 @@ async def cmd_projects(message: Message) -> None:
     await message.answer("Your projects — tap to switch:", reply_markup=_kb(*rows))
 
 
+@router.message(Command("reset"))
+async def cmd_reset(message: Message) -> None:
+    await db.get_or_create_user(message.from_user.id)
+    project = await db.get_active_project(message.from_user.id)
+    if not project:
+        await message.answer("No active project.")
+        return
+    await db.clear_messages(message.from_user.id, project.id)
+    await message.answer(
+        f"🧹 Cleared our conversation for <b>{project.name}</b>. "
+        "Lesson progress kept.", parse_mode="HTML")
+
+
+@router.message(Command("delete"))
+async def cmd_delete(message: Message) -> None:
+    await db.get_or_create_user(message.from_user.id)
+    project = await db.get_active_project(message.from_user.id)
+    if not project:
+        await message.answer("No active project to delete.")
+        return
+    await message.answer(
+        f"⚠️ Delete <b>{project.name}</b> permanently? This removes the repo copy, "
+        "brief, lessons, and our chat history — can't be undone.", parse_mode="HTML",
+        reply_markup=_kb([("Delete forever 🗑", f"del:{project.id}"),
+                          ("Cancel", "cancel")]))
+
+
 # --- document uploads ------------------------------------------------------ #
 @router.message(F.document)
 async def on_document(message: Message) -> None:
@@ -200,6 +230,26 @@ async def cb_refresh(cb: CallbackQuery) -> None:
     _spawn_ingest(cb.message, pid, cb.from_user.id, url=project.repo_url)
 
 
+@router.callback_query(F.data.startswith("del:"))
+async def cb_delete(cb: CallbackQuery) -> None:
+    pid = int(cb.data.split(":")[1])
+    project = await db.get_project(pid)
+    await cb.answer()
+    if not project or project.user_id != cb.from_user.id:
+        await cb.message.answer("That project is already gone.")
+        return
+    await db.delete_project(cb.from_user.id, pid)
+    files.delete_project_dir(pid)
+    await cb.message.answer(
+        f"🗑 Deleted <b>{project.name}</b> and every copy of it. "
+        "Send a repo URL to start again.", parse_mode="HTML")
+
+
+@router.callback_query(F.data == "cancel")
+async def cb_cancel(cb: CallbackQuery) -> None:
+    await cb.answer("Cancelled")
+
+
 _SYNTHETIC = {"cont": "Continue with the lesson.",
               "again": "I don't fully get it — explain again, differently.",
               "quiz": "Quiz me on what we just covered.",
@@ -223,7 +273,14 @@ async def _run_tutor(message: Message, project_id: int, text: str,
         await message.answer("You've hit today's usage limit — back tomorrow! 🌙")
         return
     await message.bot.send_chat_action(message.chat.id, "typing")
-    reply = await agent.run_tutor_turn(user_id, project_id, text)
+    try:
+        reply = await agent.run_tutor_turn(user_id, project_id, text)
+    except LLMError as e:
+        await message.answer(
+            "I'm a bit overloaded right now — try again in a minute. 🙏" if e.overloaded
+            else "Something went wrong on my end. Your message wasn't lost — "
+                 "just ask again.")
+        return
     await rendering.send_long(message, reply,
                               reply_markup=_lesson_kb() if lesson_kb else None)
 

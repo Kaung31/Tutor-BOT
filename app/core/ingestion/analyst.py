@@ -104,7 +104,8 @@ async def generate_brief(name: str, input_text: str, project_id: int, user_id: i
         system=ANALYST_SYSTEM,
         messages=[{"role": "user", "content":
                    input_text + "\n\n" + BRIEF_INSTRUCTION.format(name=name)}],
-        model=settings.analyst_model, max_tokens=8000,
+        model=settings.analyst_model, max_tokens=settings.brief_max_tokens,
+        temperature=settings.analyst_temperature, timeout=settings.brief_timeout_s,
         user_id=user_id, project_id=project_id,
     )
     return client.text_of(msg)
@@ -133,7 +134,8 @@ async def generate_outline(name: str, input_text: str, brief: str,
         msg = await client.complete(
             system=ANALYST_SYSTEM,
             messages=[{"role": "user", "content": prompt}],
-            model=settings.analyst_model, max_tokens=4000,
+            model=settings.analyst_model, max_tokens=settings.outline_max_tokens,
+            temperature=settings.analyst_temperature, timeout=settings.outline_timeout_s,
             user_id=user_id, project_id=project_id,
         )
         raw = client.text_of(msg)

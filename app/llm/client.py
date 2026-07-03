@@ -1,24 +1,36 @@
 """Thin Anthropic wrapper: retried calls, prompt caching, usage logging.
 
 The tool-calling loop lives in core/tutor/agent.py; this module just does one
-resilient `messages.create` and knows how to mark system blocks cacheable.
+resilient `messages.create`, knows how to mark system blocks cacheable, and
+surfaces overload distinctly so the adapter can say "try again in a minute".
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import random
 
-from anthropic import AsyncAnthropic
-from anthropic import APIConnectionError, APIStatusError, RateLimitError
+from anthropic import (AsyncAnthropic, APIConnectionError, APIStatusError,
+                       APITimeoutError, RateLimitError)
 
 from app.config import settings
 from app.storage import db
 
 log = logging.getLogger(__name__)
 
-_client = AsyncAnthropic(api_key=settings.anthropic_api_key)
+# max_retries=0: our loop below is the single source of retry/backoff truth (§9),
+# otherwise the SDK's default 2 retries compound with ours.
+_client = AsyncAnthropic(api_key=settings.anthropic_api_key, max_retries=0)
 
-_RETRYABLE = (RateLimitError, APIConnectionError, APIStatusError)
+_RETRYABLE = (RateLimitError, APIConnectionError, APITimeoutError, APIStatusError)
+
+
+class LLMError(Exception):
+    """Raised after retries are exhausted. `overloaded` picks the user message."""
+
+    def __init__(self, overloaded: bool = False):
+        self.overloaded = overloaded
+        super().__init__("overloaded" if overloaded else "llm call failed")
 
 
 def cached_system(static: str, dynamic: str = "") -> list[dict]:
@@ -35,28 +47,47 @@ def cached_system(static: str, dynamic: str = "") -> list[dict]:
     return blocks
 
 
+def _status(e: Exception) -> int | None:
+    return getattr(e, "status_code", None)
+
+
+def _is_overload(e: Exception) -> bool:
+    return isinstance(e, RateLimitError) or _status(e) in (429, 529)
+
+
+def _is_5xx(e: Exception) -> bool:
+    sc = _status(e)
+    return sc is not None and 500 <= sc < 600
+
+
 async def complete(
     *,
     system: list[dict] | str,
     messages: list[dict],
     model: str,
-    max_tokens: int = 4096,
+    max_tokens: int,
+    temperature: float = 1.0,
+    timeout: float | None = None,
     tools: list[dict] | None = None,
     user_id: int | None = None,
     project_id: int | None = None,
-    retries: int = 2,
+    retries: int | None = None,
 ):
     """One messages.create with backoff retries. Returns the raw Message.
 
-    Records token usage (input, output, and cache reads count as input) so the
-    daily-budget check has data.
+    Backoff (guide §9): 5xx retries immediately once then backs off; 429/overload
+    backs off exponentially with jitter (1s -> 2s -> 4s). Records token usage
+    (cache reads count as input) so the daily-budget check has data.
     """
+    retries = settings.llm_retries if retries is None else retries
     kwargs: dict = {"model": model, "max_tokens": max_tokens,
-                    "system": system, "messages": messages}
+                    "temperature": temperature, "system": system,
+                    "messages": messages}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
     if tools:
         kwargs["tools"] = tools
 
-    last_err: Exception | None = None
     for attempt in range(retries + 1):
         try:
             msg = await _client.messages.create(**kwargs)
@@ -67,12 +98,25 @@ async def complete(
             await db.record_usage(user_id, project_id, model, in_tok, u.output_tokens)
             return msg
         except _RETRYABLE as e:
-            last_err = e
-            wait = 2 ** attempt
-            log.warning("LLM call failed (attempt %d), retrying in %ds: %s",
+            # APIStatusError also covers 4xx (bad request, auth) — those aren't
+            # transient, so don't waste retries/money; fail fast.
+            transient = (isinstance(e, (RateLimitError, APIConnectionError,
+                                        APITimeoutError))
+                         or _is_5xx(e) or _is_overload(e))
+            if not transient:
+                log.error("LLM call non-retryable error: %s", e)
+                raise LLMError(overloaded=False) from e
+            if attempt == retries:
+                log.error("LLM call failed after %d attempts: %s", attempt + 1, e)
+                raise LLMError(overloaded=_is_overload(e)) from e
+            if _is_5xx(e) and attempt == 0:
+                wait = 0.0  # 5xx: one immediate retry
+            else:
+                base = 2 ** attempt
+                wait = base + random.uniform(0, base * 0.5)  # jittered backoff
+            log.warning("LLM call failed (attempt %d), retrying in %.1fs: %s",
                         attempt + 1, wait, e)
             await asyncio.sleep(wait)
-    raise last_err  # exhausted retries
 
 
 def text_of(msg) -> str:

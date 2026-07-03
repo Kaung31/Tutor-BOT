@@ -26,6 +26,21 @@ def _active_ordinal(lessons, progress: dict[int, str]) -> int | None:
     return max(ords) if ords else None
 
 
+def _trim_history(system_text: str, messages: list[dict]) -> list[dict]:
+    """Context-overflow guard (guide §9): the brief never shrinks and history
+    grows, so drop OLDEST turns first until input fits under the limit. Never
+    touches system (brief+rules). chars/4 token estimate is fine here."""
+    limit = settings.context_token_limit - settings.tutor_max_tokens
+    sys_tokens = len(system_text) // 4
+    while len(messages) > 1 and (
+            sys_tokens + sum(len(str(m["content"])) for m in messages) // 4 > limit):
+        messages.pop(0)
+    # Anthropic requires the first message to be role 'user'
+    while len(messages) > 1 and messages[0]["role"] == "assistant":
+        messages.pop(0)
+    return messages
+
+
 async def run_tutor_turn(user_id: int, project_id: int, user_message: str) -> str:
     """Serialized per user. Returns the final assistant text."""
     async with _locks[user_id]:
@@ -43,13 +58,15 @@ async def _turn(user_id: int, project_id: int, user_message: str) -> str:
     history = await db.recent_messages(user_id, project_id, HISTORY_TURNS)
     messages = [{"role": m["role"], "content": m["content"]} for m in history]
     messages.append({"role": "user", "content": user_message})
+    messages = _trim_history(static + dynamic, messages)
 
     final_text = ""
     for _ in range(MAX_TOOL_ITERATIONS):
         msg = await client.complete(
             system=system, messages=messages, model=settings.tutor_model,
-            max_tokens=2000, tools=tools.TOOLS,
-            user_id=user_id, project_id=project_id)
+            max_tokens=settings.tutor_max_tokens,
+            temperature=settings.tutor_temperature, timeout=settings.tutor_timeout_s,
+            tools=tools.TOOLS, user_id=user_id, project_id=project_id)
 
         if msg.stop_reason != "tool_use":
             final_text = client.text_of(msg)

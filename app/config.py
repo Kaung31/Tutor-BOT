@@ -12,6 +12,18 @@ class Settings(BaseSettings):
     analyst_model: str = "claude-opus-4-8"
     tutor_model: str = "claude-haiku-4-5-20251001"
 
+    # --- LLM call knobs (guide §9); tune from real transcripts, not theory ---
+    analyst_temperature: float = 0.0   # extraction/grounding: deterministic
+    tutor_temperature: float = 0.6     # teaching: varied phrasing, still factual
+    brief_max_tokens: int = 8000
+    outline_max_tokens: int = 4000
+    tutor_max_tokens: int = 1000       # also enforces "short messages" pedagogy
+    brief_timeout_s: int = 300
+    outline_timeout_s: int = 120
+    tutor_timeout_s: int = 60
+    llm_retries: int = 2
+    context_token_limit: int = 180_000  # trim oldest history before this (brief never drops)
+
     daily_token_budget: int = 200_000
     max_repo_mb: int = 200
     clone_timeout_s: int = 120

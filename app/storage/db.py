@@ -144,6 +144,30 @@ async def get_project(project_id: int) -> Project | None:
     return _row_to_project(row) if row else None
 
 
+async def clear_messages(user_id: int, project_id: int) -> None:
+    """/reset — wipe conversation history, keep project + lesson progress."""
+    await _conn().execute(
+        "DELETE FROM messages WHERE user_id=? AND project_id=?", (user_id, project_id))
+    await _conn().commit()
+
+
+async def delete_project(user_id: int, project_id: int) -> None:
+    """/delete — actually remove the project's rows (children first for FK). The
+    on-disk repo/brief/lessons dir is removed separately by files.delete_project_dir."""
+    c = _conn()
+    await c.execute("DELETE FROM lessons WHERE project_id=?", (project_id,))
+    await c.execute("DELETE FROM progress WHERE project_id=? AND user_id=?",
+                    (project_id, user_id))
+    await c.execute("DELETE FROM messages WHERE project_id=? AND user_id=?",
+                    (project_id, user_id))
+    await c.execute("DELETE FROM usage WHERE project_id=?", (project_id,))
+    await c.execute("DELETE FROM projects WHERE id=? AND user_id=?",
+                    (project_id, user_id))
+    await c.execute("UPDATE users SET active_project_id=NULL "
+                    "WHERE id=? AND active_project_id=?", (user_id, project_id))
+    await c.commit()
+
+
 async def get_project_by_url(user_id: int, repo_url: str) -> Project | None:
     cur = await _conn().execute(
         "SELECT * FROM projects WHERE user_id=? AND repo_url=? ORDER BY id DESC LIMIT 1",
